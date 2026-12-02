@@ -384,13 +384,52 @@ def check_schema_evolution_backward(
         - breaking_fields: List[str]
         - reasons: List[str]
     """
-    # TODO 7: Implement BACKWARD compatibility check.
-    _ = (registry, subject, candidate_schema)
+    latest = registry.get_latest_schema(subject)
+    if latest is None:
+        version = registry.register_raw(subject, candidate_schema)
+        return {
+            "compatible": True,
+            "registered_version": version,
+            "breaking_fields": [],
+            "reasons": ["No previous schema for subject; registered as baseline"],
+        }
+
+    old_fields = {f["name"]: f for f in latest.get("fields", [])}
+    breaking: List[str] = []
+    reasons: List[str] = []
+
+    for field_def in candidate_schema.get("fields", []):
+        name = field_def["name"]
+        old = old_fields.get(name)
+        if old is None:
+            # New field: new consumer reading OLD data needs a value for it
+            if field_def.get("required", False) and "default" not in field_def:
+                breaking.append(name)
+                reasons.append(
+                    f"Added required field '{name}' without default: old records cannot be read"
+                )
+            else:
+                reasons.append(f"Added field '{name}' with default/optional: allowed")
+        elif old.get("type") != field_def.get("type"):
+            breaking.append(name)
+            reasons.append(
+                f"Changed type of '{name}' from {old.get('type')} to {field_def.get('type')}"
+            )
+
+    if breaking:
+        return {
+            "compatible": False,
+            "registered_version": None,
+            "breaking_fields": breaking,
+            "reasons": reasons,
+        }
+
+    version = registry.register_raw(subject, candidate_schema)
     return {
-        "compatible": False,
-        "registered_version": None,
+        "compatible": True,
+        "registered_version": version,
         "breaking_fields": [],
-        "reasons": ["Not implemented yet"],
+        "reasons": reasons or ["No changes affecting BACKWARD compatibility"],
     }
 
 
