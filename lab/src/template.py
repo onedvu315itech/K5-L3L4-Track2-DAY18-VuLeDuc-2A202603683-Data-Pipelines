@@ -55,14 +55,52 @@ def run_delete_visibility_drill(
     # 4. Update hop_shipment_id: IN_TRANSIT -> DELIVERY_FAILED -> COD_COLLECTED
     # 5. Hard-delete delete_shipment_id
     # 6. Compare extract_nightly_batch() vs. read_cdc_events("logix_m1_slot", include_tombstones=True)
-    _ = (seed_path, delete_shipment_id, hop_shipment_id)
+    seed_path = Path(seed_path) if seed_path else RAW_DATA_DIR / "logix_shipments_seed.json"
+    with open(seed_path, "r", encoding="utf-8") as f:
+        shipments: List[Dict[str, Any]] = json.load(f)
+
+    db = SourceDatabase()
+    db.create_replication_slot("logix_m1_slot", start_lsn=0)
+
+    for s in shipments:
+        db.insert_shipment(s)
+
+    # Intermediate hops on hop_shipment_id (timestamps strictly after seed data)
+    base_ts = max(int(s["updated_at_ms"]) for s in shipments)
+    for i, status in enumerate(["IN_TRANSIT", "DELIVERY_FAILED", "COD_COLLECTED"], start=1):
+        db.update_shipment_status(hop_shipment_id, status, base_ts + i * 60_000)
+
+    # Hard delete
+    db.hard_delete_shipment(delete_shipment_id, base_ts + 4 * 60_000)
+
+    # Nightly batch: only sees final state
+    batch_rows = db.extract_nightly_batch()
+    batch_ids = [r["shipment_id"] for r in batch_rows]
+    batch_saw_delete = delete_shipment_id in batch_ids
+    batch_saw_failed = any(
+        r["shipment_id"] == hop_shipment_id and r["status"] == "DELIVERY_FAILED" for r in batch_rows
+    )
+
+    # CDC: full change history incl. delete + tombstone
+    events = db.read_cdc_events("logix_m1_slot", include_tombstones=True)
+    tombstones = [e for e in events if e["key"] == delete_shipment_id and e["value"] is None]
+    data_events = [e for e in events if e["value"] is not None]  # guard tombstones first
+    delete_events = [
+        e for e in data_events if e["key"] == delete_shipment_id and e["value"]["op"] == "d"
+    ]
+    hop_statuses = [
+        e["value"]["after"]["status"]
+        for e in data_events
+        if e["key"] == hop_shipment_id and e["value"]["after"] is not None
+    ]
+
     return {
-        "batch_shipment_ids": [],
-        "batch_saw_delete": True,
-        "batch_saw_intermediate_failed": True,
-        "cdc_delete_events": [],
-        "tombstone_events": [],
-        "cdc_hop_statuses": [],
+        "batch_shipment_ids": batch_ids,
+        "batch_saw_delete": batch_saw_delete,
+        "batch_saw_intermediate_failed": batch_saw_failed,
+        "cdc_delete_events": delete_events,
+        "tombstone_events": tombstones,
+        "cdc_hop_statuses": hop_statuses,
     }
 
 
