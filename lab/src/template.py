@@ -121,9 +121,22 @@ def write_order_and_outbox_atomic(
     inserting the outbox record so the transaction rolls back BOTH writes.
     Return True on commit.
     """
-    # TODO 2: Replace placeholder with atomic transaction implementation.
-    _ = (db, order, event_id, event_type, fail_after_order)
-    return False
+    outbox_event = {
+        "id": event_id,
+        "aggregatetype": "Shipment",
+        "aggregateid": order["shipment_id"],
+        "type": event_type,
+        "payload": json.dumps(order, sort_keys=True),
+        "created_at_ms": int(order.get("updated_at_ms", 0)),
+    }
+    # Both writes share ONE transaction: inner insert_* calls reuse the outer tx
+    # (SourceDatabase.transaction is re-entrant), so any exception rolls back both.
+    with db.transaction():
+        db.insert_shipment(order)
+        if fail_after_order:
+            raise RuntimeError("Simulated failure between order write and outbox write")
+        db.insert_outbox_event(outbox_event)
+    return True
 
 
 def route_outbox_event(
@@ -140,8 +153,11 @@ def route_outbox_event(
         - Headers: {"event_id": outbox_record["id"], "event_type": outbox_record["type"]}
     """
     # TODO 3: Replace placeholder with broker.produce(...) call using Outbox Event Router rules.
-    _ = (outbox_record, topic_prefix)
-    return broker.produce("placeholder.topic", key="placeholder", value=None)
+    topic = f"{topic_prefix}.outbox.event.{outbox_record['aggregatetype']}"
+    payload = outbox_record["payload"]
+    value = json.loads(payload) if isinstance(payload, str) else payload
+    headers = {"event_id": outbox_record["id"], "event_type": outbox_record["type"]}
+    return broker.produce(topic, key=outbox_record["aggregateid"], value=value, headers=headers)
 
 
 # =============================================================================
